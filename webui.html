@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>群友语录</title>
+  <style>
+    main { box-sizing: border-box; max-width: 1200px; margin: auto; padding: 16px; }
+    h2 { margin: 0; font-size: 1.1rem; }
+    #workspace { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
+    #filters, .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }
+    #filters .field { display: grid; gap: 6px; flex: 1 1 12rem; min-width: 0; }
+    #filters :is(input, select) { width: 100%; box-sizing: border-box; }
+    .toolbar { align-items: center; }
+    .pagination { margin-top: 12px; justify-content: space-between; }
+    .table-scroll { overflow-x: auto; }
+    .maibot-table th { white-space: nowrap; }
+    .maibot-table td { overflow-wrap: anywhere; }
+    .layout { display: grid; gap: 12px; align-items: start; }
+    .layout > * { min-width: 0; }
+    .preview { max-height: 66vh; overflow: auto; margin-block: 12px; }
+    .preview img { display: block; max-width: 100%; height: auto; margin-inline: auto; }
+    .preview img[hidden] { display: none; }
+    #status { min-height: 1.4em; }
+    #status[data-error="true"] { color: var(--maibot-danger); }
+    :is(button, input, select):focus-visible { box-shadow: 0 0 0 2px var(--maibot-primary) !important; }
+    @media (min-width: 900px) {
+      .layout:has(#detail:not([hidden])) { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+    }
+  </style>
+</head>
+<body class="maibot-page">
+<main>
+  <p class="maibot-muted">按群或编号筛选，点击编号预览图片。删除不会撤回已发送的群消息。</p>
+  <fieldset id="workspace" aria-label="语录库" disabled>
+    <form id="filters" class="maibot-card">
+      <div class="field">
+        <label for="group">群聊</label>
+        <select id="group" class="maibot-select"><option value="">全部群聊</option></select>
+      </div>
+      <div class="field">
+        <label for="number">语录编号</label>
+        <input id="number" class="maibot-input" type="search" maxlength="24" placeholder="例如 #12">
+      </div>
+      <div class="toolbar">
+        <button type="submit" class="maibot-button maibot-button-primary">筛选</button>
+        <button id="refresh" type="button" class="maibot-button">刷新</button>
+      </div>
+    </form>
+    <p id="status" role="status" class="maibot-muted">正在连接 MaiBot…</p>
+    <div class="layout">
+      <section class="maibot-card" aria-label="语录列表">
+        <div class="table-scroll">
+          <table class="maibot-table">
+            <thead><tr><th scope="col">编号</th><th scope="col">群聊</th><th scope="col">投稿人</th><th scope="col">投稿时间</th></tr></thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+        <p id="empty" class="maibot-muted" hidden></p>
+        <nav class="toolbar pagination" aria-label="语录翻页">
+          <span id="summary" class="maibot-muted"></span>
+          <div class="toolbar">
+            <button id="previous" class="maibot-button" type="button" disabled>上一页</button>
+            <button id="next" class="maibot-button" type="button" disabled>下一页</button>
+          </div>
+        </nav>
+      </section>
+      <section id="detail" class="maibot-card" aria-labelledby="detail-title" hidden>
+        <h2 id="detail-title"></h2>
+        <p id="detail-meta" class="maibot-muted"></p>
+        <div class="preview">
+          <img id="image" alt="语录图片预览" hidden>
+          <p id="image-note" class="maibot-muted" role="status"></p>
+        </div>
+        <button id="remove" class="maibot-button maibot-button-danger" type="button">删除语录</button>
+      </section>
+    </div>
+  </fieldset>
+</main>
+<script>
+  const byId = (id) => document.getElementById(id);
+  const workspace = byId('workspace');
+  const group = byId('group');
+  const number = byId('number');
+  const rows = byId('rows');
+  const detail = byId('detail');
+  const image = byId('image');
+  const imageNote = byId('image-note');
+  const status = byId('status');
+  const groupNames = new Map();
+  const date = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+  let busy = false;
+  let filters = { group_id: '', quote_id: '' };
+  let page = 1;
+  let selected = null;
+
+  const currentFilters = () => ({ group_id: group.value, quote_id: number.value.trim() });
+  const groupLabel = (id) => groupNames.has(id) ? `${groupNames.get(id)}（${id}）` : `群 ${id}`;
+  const quoteDate = (record) => date.format(record.created_at * 1000);
+
+  async function run(task) {
+    if (busy) return;
+    busy = workspace.disabled = true;
+    workspace.setAttribute('aria-busy', 'true');
+    status.dataset.error = 'false';
+    status.textContent = '正在处理…';
+    try {
+      status.textContent = (await task()) ?? '';
+    } catch (error) {
+      status.dataset.error = 'true';
+      status.textContent = error.message;
+    } finally {
+      busy = workspace.disabled = false;
+      workspace.removeAttribute('aria-busy');
+    }
+  }
+
+  async function loadGroups() {
+    const previous = group.value;
+    const result = await maibot.query('groups');
+    groupNames.clear();
+    group.replaceChildren(new Option('全部群聊', ''));
+    for (const entry of result.groups) {
+      if (entry.name) groupNames.set(entry.id, entry.name);
+      group.add(new Option(groupLabel(entry.id), entry.id));
+    }
+    if (Array.from(group.options).some((option) => option.value === previous)) group.value = previous;
+  }
+
+  function closePreview() {
+    detail.hidden = true;
+    image.hidden = true;
+    image.removeAttribute('src');
+    selected = null;
+  }
+
+  function displayRow(record) {
+    const row = document.createElement('tr');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'maibot-button';
+    button.textContent = `#${record.id}`;
+    button.setAttribute('aria-label', `预览语录 #${record.id}`);
+    button.setAttribute('aria-controls', 'detail');
+    button.setAttribute('aria-pressed', 'false');
+    button.addEventListener('click', () => run(() => preview(record, button)));
+    row.insertCell().append(button);
+    row.insertCell().textContent = groupLabel(record.group_id);
+    row.insertCell().textContent = record.user_nickname || record.user_id;
+    row.insertCell().textContent = quoteDate(record);
+    return row;
+  }
+
+  async function loadQuotes(targetPage, nextFilters = filters) {
+    const result = await maibot.query('list', { ...nextFilters, page: targetPage });
+    if (result.error) throw new Error(result.error);
+    filters = nextFilters;
+    page = result.page;
+    closePreview();
+    rows.replaceChildren(...result.rows.map(displayRow));
+    byId('summary').textContent = `共 ${result.total} 条 · 第 ${page} / ${result.pages} 页`;
+    byId('empty').hidden = result.total > 0;
+    byId('empty').textContent = filters.group_id || filters.quote_id ? '没有符合条件的语录。' : '还没有语录。';
+    byId('previous').disabled = page === 1;
+    byId('next').disabled = page === result.pages;
+  }
+
+  async function preview(record, button) {
+    closePreview();
+    rows.querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
+    button.setAttribute('aria-pressed', 'true');
+    const target = { quote_id: record.id, group_id: record.group_id };
+    selected = target;
+    byId('detail-title').textContent = `语录 #${record.id}`;
+    const author = record.user_nickname ? `${record.user_nickname}（${record.user_id}）` : record.user_id;
+    byId('detail-meta').textContent = `${groupLabel(record.group_id)} · 投稿人 ${author} · ${quoteDate(record)}`;
+    imageNote.textContent = '';
+    detail.hidden = false;
+    const result = await maibot.query('preview', target);
+    if (result.error) {
+      imageNote.textContent = result.error;
+      return;
+    }
+    image.src = result.src;
+    image.hidden = false;
+  }
+
+  async function removeSelected() {
+    if (!selected) return;
+    let result;
+    try {
+      result = await maibot.action('delete', selected);
+    } catch (error) {
+      if (/^(Error: )?Action cancelled$/.test(error.message)) return '已取消删除。';
+      throw new Error(`未能确认删除结果，请刷新核对：${error.message}`);
+    }
+    if (result.error) throw new Error(result.error);
+    closePreview();
+    rows.querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
+    try {
+      await loadQuotes(page);
+    } catch (error) {
+      throw new Error(`${result.message}列表刷新失败：${error.message}`);
+    }
+    return result.message;
+  }
+
+  const refresh = () => run(async () => {
+    await loadGroups();
+    await loadQuotes(1, currentFilters());
+  });
+  byId('filters').addEventListener('submit', (event) => {
+    event.preventDefault();
+    void run(() => loadQuotes(1, currentFilters()));
+  });
+  byId('refresh').addEventListener('click', refresh);
+  byId('previous').addEventListener('click', () => run(() => loadQuotes(page - 1)));
+  byId('next').addEventListener('click', () => run(() => loadQuotes(page + 1)));
+  byId('remove').addEventListener('click', () => run(removeSelected));
+  void maibot.ready.then(refresh);
+</script>
+</body>
+</html>

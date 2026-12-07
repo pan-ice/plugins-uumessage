@@ -1,9 +1,9 @@
 {
   "manifest_version": 2,
   "id": "github.pan-ice.plugins-uumessage",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "name": "群友语录",
-  "description": "群聊图片投稿与随机语录，支持群组数据隔离。回复图片发送 /投稿 即可投稿，发送 /群友语录 随机获取一条语录。",
+  "description": "群聊图片语录，支持固定编号、随机查看和按编号删除，以及在 MaiBot WebUI 中跨群查阅和管理。",
   "author": {
     "name": "pan-ice",
     "url": "https://github.com/pan-ice"
@@ -16,18 +16,23 @@
     "issues": "https://github.com/pan-ice/plugins-uumessage/issues"
   },
   "host_application": {
-    "min_version": "1.0.0",
+    "min_version": "1.4.0",
     "max_version": "1.99.99"
   },
   "sdk": {
-    "min_version": "2.0.0",
+    "min_version": "2.20.0",
     "max_version": "2.99.99"
   },
-  "dependencies": [],
+  "dependencies": [
+    {"type": "python_package", "name": "pillow", "version_spec": ">=12.3.0"}
+  ],
   "capabilities": [
     "send.text",
-    "send.image",
-    "message.get_by_id"
+    "send.hybrid",
+    "chat.get_group_streams",
+    "message.get_by_id",
+    "config.get",
+    "api.call"
   ],
   "i18n": {
     "default_locale": "zh-CN",
