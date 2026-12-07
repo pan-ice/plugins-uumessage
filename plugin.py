@@ -5,11 +5,17 @@ from __future__ import annotations
 from contextlib import closing
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Tuple, Union
+from shutil import copy2
+from stat import S_ISREG
+from tempfile import TemporaryDirectory, TemporaryFile
+from typing import Any, BinaryIO, Callable, Dict, List, Literal, NamedTuple, Optional, Tuple, TypeVar, Union
+from uuid import uuid4
+from zipfile import ZIP_FILECOUNT_LIMIT, ZIP_STORED, ZipFile
 
 import asyncio
 import base64
 import hashlib
+import json
 import re
 import sqlite3
 import time
@@ -22,15 +28,21 @@ from PIL import Image
 # 路径常量
 # ---------------------------------------------------------------------------
 
-PLUGIN_DIR = Path(__file__).resolve().parent
-DATA_DIR = PLUGIN_DIR / "data"
-DB_PATH = DATA_DIR / "quotes.db"
-IMAGES_DIR = DATA_DIR / "images"
+LEGACY_DATA_DIR = Path(__file__).resolve().parent / "data"
+QUOTE_DB_NAME = "quotes.db"
+QUOTE_DB_FILES = frozenset(f"{QUOTE_DB_NAME}{suffix}" for suffix in ("", "-journal", "-shm", "-wal"))
+QUOTE_MIGRATION_VERSION = 1
 MAX_QUOTE_ID = 2**63 - 1
 GROUP_ROLE_TIMEOUT_SECONDS = 8
+MIB = 1024 * 1024
+GROUP_EXPORT_CHUNK_BYTES = MIB
+GROUP_EXPORT_RETENTION_MS = 5 * 60 * 1000
+_QuoteIOResult = TypeVar("_QuoteIOResult")
+ZIP_DIRECTORY_END_BYTES = 22
+ZIP_ENTRY_HEADER_BYTES = 76
 WEBUI_PAGE_SIZE = 20
 WEBUI_PREVIEW_MAX_BYTES = 360 * 1024
-WEBUI_PREVIEW_MAX_PIXELS = 32_000_000
+QUOTE_PREVIEW_MAX_PIXELS = 32_000_000
 
 
 # ---------------------------------------------------------------------------
@@ -46,7 +58,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用群友语录插件")
-    config_version: str = Field(default="1.0.0", description="配置版本")
+    config_version: str = Field(default="1.1.0", description="配置版本")
 
 
 class LimitsConfig(PluginConfigBase):
@@ -57,6 +69,13 @@ class LimitsConfig(PluginConfigBase):
     __ui_order__ = 1
 
     max_quotes_per_group: int = Field(default=500, description="每个群最大语录数量，超出后自动清理最旧记录")
+    export_zip_max_mib: int = Field(
+        default=200,
+        ge=1,
+        le=1024,
+        description="/语录列表导出的单个 ZIP 最大体积（MiB），超出时自动分卷",
+        json_schema_extra={"label": "导出 ZIP 单卷上限（MiB）"},
+    )
 
 
 class GroupQuotesConfig(PluginConfigBase):
@@ -76,15 +95,33 @@ class GroupQuotesPlugin(MaiBotPlugin):
 
     config_model = GroupQuotesConfig
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._export_task: Optional[asyncio.Task[None]] = None
+
+    @property
+    def _storage_dir(self) -> Path:
+        return self.ctx.paths.data_dir / "quotes"
+
     # ---- 生命周期 ----
 
     async def on_load(self) -> None:
         """插件加载时初始化数据目录和数据库。"""
-        await asyncio.to_thread(_initialize_storage)
+        migration = await asyncio.to_thread(
+            _initialize_storage, self._storage_dir, LEGACY_DATA_DIR, plugin_id=self.ctx.plugin_id
+        )
+        if migration is not None:
+            self.ctx.logger.info("已从 %s 迁移群友语录至 %s，旧数据已保留", migration.source, self._storage_dir)
+            if migration.missing_images:
+                self.ctx.logger.warning("旧语录库有 %d 条缺少图片文件，已保留记录及编号", migration.missing_images)
         self.ctx.logger.info("群友语录插件已加载")
 
     async def on_unload(self) -> None:
-        """记录插件卸载。"""
+        """停止导出后卸载插件。"""
+        task = self._export_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         self.ctx.logger.info("群友语录插件已卸载")
 
     async def on_config_update(self, scope: str, config_data: Dict[str, Any], version: str) -> None:
@@ -92,7 +129,7 @@ class GroupQuotesPlugin(MaiBotPlugin):
 
     @API("quotes_webui_groups", public=False)
     async def webui_groups(self) -> Dict[str, Any]:
-        group_ids = await asyncio.to_thread(_list_quote_group_ids)
+        group_ids = await asyncio.to_thread(_list_quote_group_ids, self._storage_dir)
         if not group_ids:
             return {"groups": []}
         streams = await self.ctx.chat.get_group_streams(platform="qq")
@@ -106,14 +143,18 @@ class GroupQuotesPlugin(MaiBotPlugin):
         number = _parse_quote_id(quote_id)
         if quote_id.strip() and number is None:
             return {"error": "请输入有效的语录编号，例如 #12。"}
-        return await asyncio.to_thread(_list_quotes, group_id, number, page)
+        return await asyncio.to_thread(_list_quotes, self._storage_dir, group_id, number, page)
 
     @API("quotes_webui_preview", public=False)
     async def webui_preview(self, quote_id: str, group_id: str) -> Dict[str, str]:
         number = _parse_quote_id(quote_id)
         if number is None or not group_id:
             return {"error": "缺少有效的语录编号或群号。"}
-        return await asyncio.to_thread(_preview_quote, number, group_id)
+        try:
+            return await asyncio.to_thread(_preview_quote, self._storage_dir, number, group_id)
+        except (OSError, ValueError) as error:
+            self.ctx.logger.error("预览群 %s 的语录 #%d 失败：%s", group_id, number, error)
+            return {"error": "无法读取语录图片，请检查插件日志。"}
 
     @API("quotes_webui_delete", public=False)
     async def webui_delete(self, quote_id: str, group_id: str) -> Dict[str, str]:
@@ -121,7 +162,7 @@ class GroupQuotesPlugin(MaiBotPlugin):
         if number is None or not group_id:
             return {"error": "缺少有效的语录编号或群号。"}
         try:
-            outcome, _ = await asyncio.to_thread(_delete_quote, number, group_id=group_id)
+            outcome, _ = await asyncio.to_thread(_delete_quote, self._storage_dir, number, group_id=group_id)
         except ValueError as error:
             return {"error": str(error)}
         if outcome != "deleted":
@@ -205,6 +246,7 @@ class GroupQuotesPlugin(MaiBotPlugin):
 
         quote_id, created = await asyncio.to_thread(
             _save_quote,
+            self._storage_dir,
             group_id=group_id,
             user_id=user_id,
             user_nickname=user_nickname,
@@ -250,7 +292,7 @@ class GroupQuotesPlugin(MaiBotPlugin):
             await self.ctx.send.text("用法：/群友语录 [编号]，例如 /群友语录 12", stream_id)
             return False, "无效的语录编号", True
 
-        quote = await asyncio.to_thread(_read_quote, group_id, quote_id)
+        quote = await asyncio.to_thread(_read_quote, self._storage_dir, group_id, quote_id)
         if quote is None:
             reply = "本群还没有语录，快来 /投稿 吧！" if quote_id is None else f"本群没有语录 #{quote_id}。"
             await self.ctx.send.text(reply, stream_id)
@@ -258,7 +300,7 @@ class GroupQuotesPlugin(MaiBotPlugin):
 
         selected_id, image_base64 = quote
         if image_base64 is None:
-            await self.ctx.send.text(f"语录 #{selected_id} 的图片文件丢失，请重新投稿。", stream_id)
+            await self.ctx.send.text(f"语录 #{selected_id} 缺少原图，编号仍保留。可补回文件或重新投稿同一张原图。", stream_id)
             return False, "文件丢失", True
 
         # 3. 将编号与图片作为同一条消息发送
@@ -272,6 +314,171 @@ class GroupQuotesPlugin(MaiBotPlugin):
             await self.ctx.send.text(f"语录 #{selected_id} 发送失败。", stream_id)
             return False, "发送语录失败", True
         return True, "已发送语录", True
+
+    @Command(
+        "list_quotes",
+        description="将本群语录导出为 ZIP 群文件",
+        pattern=r"^/语录列表$",
+    )
+    async def handle_list_quotes(
+        self,
+        stream_id: str = "",
+        group_id: str = "",
+        platform: str = "",
+        message: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> Tuple[bool, str, bool]:
+        """从当前 QQ 群启动语录导出。"""
+        del kwargs
+        if platform != "qq" or not stream_id or not re.fullmatch(r"[1-9][0-9]{0,18}", group_id):
+            reply = "语录列表仅支持在 QQ 群聊中导出。"
+            await self.ctx.send.text(reply, stream_id)
+            return False, reply, True
+
+        message_info = message.get("message_info") if message is not None else None
+        metadata = message_info.get("additional_config") if isinstance(message_info, dict) else None
+        adapter_id = _quote_export_adapter(metadata)
+        if adapter_id is None:
+            reply = "当前 QQ 适配器不支持语录文件导出，请使用 NapCat 或 SnowLuma 适配器。"
+            await self.ctx.send.text(reply, stream_id)
+            return False, reply, True
+
+        if self._export_task is not None and not self._export_task.done():
+            reply = "已有语录导出正在进行，请稍后再试。"
+            await self.ctx.send.text(reply, stream_id)
+            return False, reply, True
+
+        self._export_task = asyncio.create_task(
+            self._send_quote_export(stream_id, group_id, adapter_id), name=f"quote-export:{group_id}"
+        )
+        self._export_task.add_done_callback(self._finish_quote_export)
+        return True, "已开始导出语录", True
+
+    def _finish_quote_export(self, task: asyncio.Task[None]) -> None:
+        if self._export_task is task:
+            self._export_task = None
+        if not task.cancelled() and (error := task.exception()) is not None:
+            self.ctx.logger.error("语录导出任务 %s 异常退出", task.get_name(), exc_info=error)
+
+    async def _send_quote_export(self, stream_id: str, group_id: str, adapter_id: str) -> None:
+        volumes_sent = 0
+        volume_count = 0
+        try:
+            data_dir = self._storage_dir
+            max_bytes = self.config.limits.export_zip_max_mib * MIB
+            plan = await asyncio.to_thread(_plan_quote_export, data_dir, group_id, max_bytes)
+            volume_count = len(plan.volumes)
+            if not volume_count and not plan.missing_ids:
+                await self.ctx.send.text("本群还没有语录，快来 /投稿 吧！", stream_id)
+                return
+
+            export_name = f"群友语录-{group_id}-{uuid4().hex[:8]}"
+            for index, entries in enumerate(plan.volumes, start=1):
+                suffix = f"-{index:03d}-of-{volume_count:03d}" if volume_count > 1 else ""
+                filename = f"{export_name}{suffix}.zip"
+                await self._upload_quote_volume(adapter_id, group_id, filename, entries, max_bytes)
+                volumes_sent += 1
+        except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
+            self.ctx.logger.error(
+                "群 %s 语录导出失败（已确认 %d/%d 卷）：%s", group_id, volumes_sent, volume_count, error
+            )
+            reply = "语录导出失败，请检查插件日志。"
+            if volume_count:
+                reply = f"语录导出未完成，已确认发送 {volumes_sent}/{volume_count} 个 ZIP，请检查插件日志。"
+            await self.ctx.send.text(reply, stream_id)
+            return
+
+        notes: List[str] = []
+        if plan.missing_ids:
+            labels = "、".join(f"#{quote_id}" for quote_id in plan.missing_ids[:8])
+            if len(plan.missing_ids) > 8:
+                labels += " 等"
+            notes.append(f"{len(plan.missing_ids)} 条语录的原图缺失或为空，未导出：{labels}。")
+        if plan.split_images:
+            notes.append(f"{plan.split_images} 张原图超过单卷上限；解压后按 .part 编号顺序合并可恢复原图。")
+        if notes:
+            await self.ctx.send.text("\n".join(notes), stream_id)
+
+    async def _upload_quote_volume(
+        self, adapter_id: str, group_id: str, filename: str, entries: List[_QuoteArchiveEntry], max_bytes: int
+    ) -> None:
+        api_prefix = f"{adapter_id}.adapter.napcat.file"
+        with TemporaryFile(mode="w+b", dir=self.ctx.paths.runtime_dir) as archive_file:
+            size = await _quote_file_io(
+                _write_quote_volume, archive_file, self._storage_dir, group_id, entries, max_bytes
+            )
+            remote_path = await self._stage_quote_volume(f"{api_prefix}.upload_file_stream", archive_file, size)
+
+        result = await self._call_quote_file_api(
+            f"{api_prefix}.upload_group_file",
+            {"group_id": group_id, "file": remote_path, "name": filename, "upload_file": True},
+        )
+        if not result.get("file_id"):
+            raise RuntimeError("适配器未返回已发送的群文件 ID")
+
+    async def _stage_quote_volume(self, api_name: str, archive_file: BinaryIO, size: int) -> str:
+        upload_id = uuid4().hex
+        total_chunks = (size + GROUP_EXPORT_CHUNK_BYTES - 1) // GROUP_EXPORT_CHUNK_BYTES
+        metadata = {
+            "stream_id": upload_id,
+            "filename": f"quotes-{upload_id}.zip",
+            "file_size": size,
+            "total_chunks": total_chunks,
+            "file_retention": GROUP_EXPORT_RETENTION_MS,
+        }
+        try:
+            for index in range(total_chunks):
+                chunk_size = min(GROUP_EXPORT_CHUNK_BYTES, size - index * GROUP_EXPORT_CHUNK_BYTES)
+                chunk_data = await _quote_file_io(_read_quote_chunk, archive_file, chunk_size)
+                result = await self._call_quote_file_api(
+                    api_name, {**metadata, "chunk_index": index, "chunk_data": chunk_data}
+                )
+                if (
+                    result.get("status") != "chunk_received"
+                    or result.get("stream_id") != upload_id
+                    or result.get("received_chunks") != index + 1
+                    or result.get("total_chunks") != total_chunks
+                ):
+                    raise RuntimeError(f"适配器未确认 ZIP 分块 {index + 1}/{total_chunks}")
+
+            result = await self._call_quote_file_api(api_name, {"stream_id": upload_id, "is_complete": True})
+            remote_path = result.get("file_path")
+            if (
+                result.get("status") != "file_complete"
+                or result.get("stream_id") != upload_id
+                or result.get("file_size") != size
+                or not isinstance(remote_path, str)
+                or not remote_path.strip()
+            ):
+                raise RuntimeError("适配器未返回完整的 ZIP 文件")
+            return remote_path
+        except (OSError, RuntimeError, ValueError, asyncio.CancelledError):
+            await self._reset_quote_upload(api_name, upload_id)
+            raise
+
+    async def _reset_quote_upload(self, api_name: str, upload_id: str) -> None:
+        """取消本次未完成的流；OneBot 用错误帧确认重置。"""
+        try:
+            response = await asyncio.wait_for(
+                self.ctx.api.call(api_name, version="1", params={"stream_id": upload_id, "reset": True}), timeout=5
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            self.ctx.logger.warning("清理语录上传流 %s 失败：%s", upload_id, error)
+            return
+        if not isinstance(response, dict) or response.get("wording") != "Stream reset completed":
+            self.ctx.logger.warning("清理语录上传流 %s 未收到重置确认", upload_id)
+
+    async def _call_quote_file_api(self, api_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        response = await self.ctx.api.call(api_name, version="1", params=params)
+        if not isinstance(response, dict):
+            raise RuntimeError(f"{api_name} 未返回上传结果")
+        if response.get("status") != "ok" or response.get("retcode") != 0:
+            reason = response.get("error") or response.get("wording") or response.get("message")
+            raise RuntimeError(f"{api_name} 上传失败：{str(reason)[:300]}" if reason else f"{api_name} 拒绝上传")
+        result = response.get("data")
+        if not isinstance(result, dict):
+            raise RuntimeError(f"{api_name} 未确认上传结果")
+        return result
 
     @Command(
         "delete_quote",
@@ -318,7 +525,7 @@ class GroupQuotesPlugin(MaiBotPlugin):
 
         try:
             if not group_id:
-                outcome, quote_group_id = await asyncio.to_thread(_delete_quote, quote_id)
+                outcome, quote_group_id = await asyncio.to_thread(_delete_quote, self._storage_dir, quote_id)
             else:
                 outcome, quote_group_id = await self._delete_in_group(quote_id, group_id, user_id, metadata)
         except (OSError, ValueError, sqlite3.Error) as exc:
@@ -342,7 +549,7 @@ class GroupQuotesPlugin(MaiBotPlugin):
     ) -> Tuple[Literal["deleted", "not_submitter", "not_found", "unverified", "denied"], Optional[str]]:
         """检查当前群的投稿人和管理身份，再删除本群语录。"""
         outcome, stored_group_id = await asyncio.to_thread(
-            _delete_quote, quote_id, group_id=group_id, submitter_id=user_id
+            _delete_quote, self._storage_dir, quote_id, group_id=group_id, submitter_id=user_id
         )
         if outcome != "not_submitter":
             return outcome, stored_group_id
@@ -352,7 +559,7 @@ class GroupQuotesPlugin(MaiBotPlugin):
                 return "unverified", None
             if not is_group_manager:
                 return "denied", None
-        return await asyncio.to_thread(_delete_quote, quote_id, group_id=group_id)
+        return await asyncio.to_thread(_delete_quote, self._storage_dir, quote_id, group_id=group_id)
 
     async def _is_maibot_admin(self, user_id: str) -> bool:
         """读取 MaiBot 当前的全局插件管理权限。"""
@@ -416,9 +623,110 @@ class GroupQuotesPlugin(MaiBotPlugin):
 # ---------------------------------------------------------------------------
 
 
-def _initialize_storage() -> None:
-    IMAGES_DIR.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(DB_PATH)) as db, db:
+class _QuoteMigration(NamedTuple):
+    source: Path
+    missing_images: int
+
+
+def _check_storage_path(path: Path) -> None:
+    if path.is_symlink() or path.is_junction() or path.resolve() != path:
+        raise ValueError(f"语录数据路径不能使用链接：{path}")
+
+
+def _find_legacy_storage(legacy_dir: Path, plugin_id: str) -> Optional[Path]:
+    """优先使用原目录，否则使用 WebUI 非 Git 分支更新留下的最新同插件备份。"""
+    legacy_dir = legacy_dir.absolute()
+    legacy_db = legacy_dir / QUOTE_DB_NAME
+    _check_storage_path(legacy_dir)
+    _check_storage_path(legacy_db)
+    if legacy_db.exists():
+        return legacy_dir
+
+    backup_root = legacy_dir.parents[1] / ".update_backups"
+    _check_storage_path(backup_root)
+    if not backup_root.exists():
+        return None
+
+    candidates = sorted(backup_root.iterdir(), key=lambda path: path.name, reverse=True)
+    pattern = re.compile(rf"{re.escape(plugin_id)}\.[0-9]{{20}}", re.IGNORECASE)
+    for backup in candidates:
+        if not pattern.fullmatch(backup.name):
+            continue
+        _check_storage_path(backup)
+        source = backup / "data"
+        source_db = source / QUOTE_DB_NAME
+        _check_storage_path(source)
+        _check_storage_path(source_db)
+        if not source_db.exists():
+            continue
+        manifest_path = backup / "_manifest.json"
+        _check_storage_path(manifest_path)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        if (
+            not isinstance(manifest, dict)
+            or not isinstance(manifest.get("id"), str)
+            or manifest["id"].casefold() != plugin_id.casefold()
+        ):
+            raise ValueError(f"语录更新备份的插件 ID 不匹配：{backup.name}")
+        return source
+    return None
+
+
+def _quote_db_can_receive_migration(db_path: Path) -> bool:
+    """只允许替换从未收录语录且未经迁移的数据库。"""
+    if not db_path.exists():
+        return True
+    if not db_path.is_file():
+        raise ValueError(f"语录数据库不是普通文件：{db_path}")
+    with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
+        if db.execute("PRAGMA user_version").fetchone()[0]:
+            return False
+        tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if tables - {"group_quotes", "sqlite_sequence", "sqlite_stat1", "sqlite_stat4"}:
+            return False
+        if "group_quotes" in tables and db.execute("SELECT 1 FROM group_quotes LIMIT 1").fetchone() is not None:
+            return False
+        return "sqlite_sequence" not in tables or db.execute(
+            "SELECT 1 FROM sqlite_sequence WHERE name = 'group_quotes' AND seq > 0"
+        ).fetchone() is None
+
+
+def _check_empty_migration_target(data_dir: Path) -> None:
+    """只接受空目录或本插件尚未使用的库及其 SQLite 附属文件。"""
+    _check_storage_path(data_dir)
+    if not data_dir.exists():
+        return
+    for entry in data_dir.iterdir():
+        _check_storage_path(entry)
+        if entry.name in QUOTE_DB_FILES and entry.is_file():
+            continue
+        if entry.name == "images" and entry.is_dir() and not any(entry.iterdir()):
+            continue
+        raise FileExistsError(f"语录迁移目标含有需保留的文件，请先检查：{entry}")
+    if not _quote_db_can_receive_migration(data_dir / QUOTE_DB_NAME):
+        raise FileExistsError("持久语录库已有投稿或迁移历史，不会覆盖")
+
+
+def _initialize_storage(data_dir: Path, legacy_dir: Path, *, plugin_id: str) -> Optional[_QuoteMigration]:
+    """打开持久语录库，必要时迁移同插件的旧数据。"""
+    data_dir = data_dir.parent.resolve() / data_dir.name
+    db_path = data_dir / QUOTE_DB_NAME
+    images_dir = data_dir / "images"
+    for path in (data_dir, images_dir, *(data_dir / name for name in QUOTE_DB_FILES)):
+        _check_storage_path(path)
+
+    if _quote_db_can_receive_migration(db_path):
+        source = _find_legacy_storage(legacy_dir, plugin_id)
+        if source is not None:
+            return _QuoteMigration(source, _migrate_legacy_storage(source, data_dir))
+
+    images_dir.mkdir(parents=True, exist_ok=True)
+    _prepare_quote_db(db_path)
+    return None
+
+
+def _prepare_quote_db(db_path: Path) -> None:
+    with closing(sqlite3.connect(db_path)) as db, db:
         db.execute("PRAGMA journal_mode=WAL")
         db.execute(
             """
@@ -438,20 +746,94 @@ def _initialize_storage() -> None:
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_group_quotes_dedup ON group_quotes(group_id, image_hash)")
 
 
-def _validate_image_path(group_id: str, image_path: Path) -> Path:
-    root = IMAGES_DIR.resolve()
+def _migrate_legacy_storage(legacy_dir: Path, data_dir: Path) -> int:
+    """复制旧库和引用的图片，校验完成后一次性启用新目录。"""
+    legacy_db = legacy_dir / QUOTE_DB_NAME
+    for path in (legacy_dir, legacy_dir / "images", *(legacy_dir / name for name in QUOTE_DB_FILES)):
+        _check_storage_path(path)
+    if not legacy_db.is_file():
+        raise ValueError("旧语录数据库不是旧数据目录内的普通文件")
+    _check_empty_migration_target(data_dir)
+
+    data_dir.parent.mkdir(parents=True, exist_ok=True)
+    missing_images = 0
+    with TemporaryDirectory(prefix=".quotes-migrate-", dir=data_dir.parent) as temporary:
+        staged = Path(temporary) / data_dir.name
+        (staged / "images").mkdir(parents=True)
+        staged_db = staged / QUOTE_DB_NAME
+        with (
+            closing(sqlite3.connect(f"{legacy_db.as_uri()}?mode=ro", uri=True)) as source,
+            closing(sqlite3.connect(staged_db)) as target,
+            target,
+        ):
+            source.backup(target)
+            rows = target.execute("SELECT id, group_id, image_hash FROM group_quotes").fetchall()
+            if rows and not (legacy_dir / "images").is_dir():
+                raise FileNotFoundError("旧语录库缺少 images 目录，请恢复完整备份后再迁移")
+            for quote_id, group_id, image_hash in rows:
+                image_path = _relative_image_path(group_id, image_hash)
+                old_image = _validate_image_path(legacy_dir, group_id, image_path)
+                new_image = _validate_image_path(staged, group_id, image_path)
+                if old_image.is_file():
+                    new_image.parent.mkdir(parents=True, exist_ok=True)
+                    copy2(old_image, new_image)
+                elif old_image.exists():
+                    raise ValueError(f"旧语录 #{quote_id} 的图片不是普通文件")
+                else:
+                    missing_images += 1
+                target.execute("UPDATE group_quotes SET image_path = ? WHERE id = ?", (image_path, quote_id))
+            target.execute(f"PRAGMA user_version = {QUOTE_MIGRATION_VERSION}")
+        _prepare_quote_db(staged_db)
+        _publish_migrated_storage(staged, data_dir)
+    return missing_images
+
+
+def _publish_migrated_storage(staged: Path, data_dir: Path) -> None:
+    _check_empty_migration_target(data_dir)
+    _check_storage_path(staged)
+    unused_dir = staged.parent / "unused-target"
+    _check_storage_path(unused_dir)
+    if not all(path.is_relative_to(data_dir.parent) for path in (staged, unused_dir)):
+        raise ValueError("语录迁移路径超出插件持久化目录")
+
+    had_target = data_dir.exists()
+    if had_target:
+        data_dir.rename(unused_dir)
+    try:
+        staged.rename(data_dir)
+    except OSError:
+        if had_target:
+            unused_dir.rename(data_dir)
+        raise
+
+
+def _relative_image_path(group_id: str, image_hash: str) -> str:
+    return f"images/{group_id}/{image_hash}.png"
+
+
+def _validate_image_path(data_dir: Path, group_id: str, image_path: str) -> Path:
+    data_dir = data_dir.resolve()
+    root = data_dir / "images"
     group_dir = root / group_id
-    if group_dir.parent != root or image_path.parent.resolve() != group_dir or image_path.is_symlink():
+    relative = Path(image_path)
+    path = data_dir / relative
+    if (
+        relative.anchor
+        or group_dir.parent != root
+        or path.parent != group_dir
+        or path.resolve() != path
+        or path.is_symlink()
+    ):
         raise ValueError("语录图片路径不属于当前群")
-    return image_path
+    return path
 
 
-def _list_quote_group_ids() -> List[str]:
-    with closing(sqlite3.connect(DB_PATH)) as db:
+def _list_quote_group_ids(data_dir: Path) -> List[str]:
+    with closing(sqlite3.connect(data_dir / QUOTE_DB_NAME)) as db:
         return [row[0] for row in db.execute("SELECT DISTINCT group_id FROM group_quotes ORDER BY group_id")]
 
 
-def _list_quotes(group_id: str, quote_id: Optional[int], page: int) -> Dict[str, Any]:
+def _list_quotes(data_dir: Path, group_id: str, quote_id: Optional[int], page: int) -> Dict[str, Any]:
     """在同一读取事务中取得计数和当前页，不加载图片文件。"""
     conditions: List[str] = []
     params: List[Union[int, str]] = []
@@ -462,57 +844,229 @@ def _list_quotes(group_id: str, quote_id: Optional[int], page: int) -> Dict[str,
         conditions.append("id = ?")
         params.append(quote_id)
     where = " WHERE " + " AND ".join(conditions) if conditions else ""
-    with closing(sqlite3.connect(DB_PATH)) as db, db:
+    with closing(sqlite3.connect(data_dir / QUOTE_DB_NAME)) as db, db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
         total = db.execute(f"SELECT COUNT(*) FROM group_quotes{where}", params).fetchone()[0]
         pages = max(1, (total + WEBUI_PAGE_SIZE - 1) // WEBUI_PAGE_SIZE)
         page = min(max(1, page), pages)
         rows = db.execute(
-            "SELECT CAST(id AS TEXT) AS id, group_id, user_id, substr(user_nickname, 1, 100) AS user_nickname, created_at "
+            "SELECT CAST(id AS TEXT) AS id, group_id, user_id, substr(user_nickname, 1, 100) AS user_nickname, "
+            "created_at "
             f"FROM group_quotes{where} ORDER BY id DESC LIMIT ? OFFSET ?",
             (*params, WEBUI_PAGE_SIZE, (page - 1) * WEBUI_PAGE_SIZE),
         ).fetchall()
     return {"rows": [dict(row) for row in rows], "total": total, "page": page, "pages": pages}
 
 
-def _preview_quote(quote_id: int, group_id: str) -> Dict[str, str]:
+class _PreviewImageTooLarge(ValueError):
+    pass
+
+
+def _load_preview_image(path: Path, edge: int) -> Image.Image:
+    with Image.open(path, formats=("JPEG", "PNG", "WEBP", "GIF", "BMP")) as original:
+        if original.width * original.height > QUOTE_PREVIEW_MAX_PIXELS:
+            raise _PreviewImageTooLarge("图片尺寸过大，无法预览。")
+        original.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+        if "A" not in original.getbands() and "transparency" not in original.info:
+            return original.convert("RGB")
+        with original.convert("RGBA") as transparent:
+            image = Image.new("RGB", transparent.size, "white")
+            image.paste(transparent, mask=transparent.getchannel("A"))
+        return image
+
+
+def _quote_export_adapter(metadata: Any) -> Optional[str]:
+    if not isinstance(metadata, dict) or metadata.get("relayed_by_plugin"):
+        return None
+    if metadata.get("napcat_message_type") != "group":
+        return None
+    client_type = metadata.get("client_type")
+    if client_type is None:
+        return "maibot-team.napcat-adapter"
+    if client_type in ("napcat", "snowluma"):
+        return "maibot-team.snowluma-adapter"
+    return None
+
+
+class _QuoteArchiveEntry(NamedTuple):
+    image_path: str
+    name: str
+    offset: int
+    size: int
+
+
+class _QuoteExportPlan(NamedTuple):
+    volumes: List[List[_QuoteArchiveEntry]]
+    missing_ids: List[int]
+    split_images: int
+
+
+def _export_image_extension(header: bytes) -> str:
+    for magic, extension in (
+        (b"\x89PNG\r\n\x1a\n", ".png"),
+        (b"\xff\xd8\xff", ".jpg"),
+        (b"GIF87a", ".gif"),
+        (b"GIF89a", ".gif"),
+        (b"BM", ".bmp"),
+        (b"II*\x00", ".tiff"),
+        (b"MM\x00*", ".tiff"),
+    ):
+        if header.startswith(magic):
+            return extension
+    if header.startswith(b"RIFF") and header[8:12] == b"WEBP":
+        return ".webp"
+    if header[4:8] == b"ftyp" and header[8:12] in (b"avif", b"avis"):
+        return ".avif"
+    return ".bin"
+
+
+def _zip_entry_overhead(name: str) -> int:
+    """ZIP_STORED 条目的本地头和中央目录条目均包含一次文件名。"""
+    return ZIP_ENTRY_HEADER_BYTES + 2 * len(name.encode("ascii"))
+
+
+def _plan_quote_export(data_dir: Path, group_id: str, max_bytes: int) -> _QuoteExportPlan:
+    """按 ZIP 实际字节开销分卷，单张超限图片按原字节切片。"""
+    if not group_id:
+        raise ValueError("语录导出必须指定群号")
+    with closing(sqlite3.connect(data_dir / QUOTE_DB_NAME)) as db:
+        rows = db.execute(
+            "SELECT id, image_path FROM group_quotes WHERE group_id = ? ORDER BY id DESC", (group_id,)
+        ).fetchall()
+
+    volumes: List[List[_QuoteArchiveEntry]] = []
+    current: List[_QuoteArchiveEntry] = []
+    missing_ids: List[int] = []
+    split_images = 0
+    used = ZIP_DIRECTORY_END_BYTES
+
+    def add_entry(entry: _QuoteArchiveEntry) -> None:
+        nonlocal current, used
+        entry_bytes = _zip_entry_overhead(entry.name) + entry.size
+        if used + entry_bytes > max_bytes or len(current) == ZIP_FILECOUNT_LIMIT:
+            if current:
+                volumes.append(current)
+            current = []
+            used = ZIP_DIRECTORY_END_BYTES
+        current.append(entry)
+        used += entry_bytes
+
+    for quote_id, image_path in rows:
+        path = _validate_image_path(data_dir, group_id, image_path)
+        try:
+            file_stat = path.stat()
+            if not S_ISREG(file_stat.st_mode):
+                raise ValueError(f"语录 #{quote_id} 的图片不是普通文件")
+            with path.open("rb") as image:
+                header = image.read(12)
+        except FileNotFoundError:
+            missing_ids.append(quote_id)
+            continue
+        if not header:
+            missing_ids.append(quote_id)
+            continue
+
+        filename = f"#{quote_id}{_export_image_extension(header)}"
+        if ZIP_DIRECTORY_END_BYTES + _zip_entry_overhead(filename) + file_stat.st_size <= max_bytes:
+            add_entry(_QuoteArchiveEntry(image_path, filename, 0, file_stat.st_size))
+            continue
+
+        split_images += 1
+        offset = 0
+        part_number = 1
+        while offset < file_stat.st_size:
+            part_name = f"{filename}.part{part_number:04d}"
+            capacity = max_bytes - ZIP_DIRECTORY_END_BYTES - _zip_entry_overhead(part_name)
+            if capacity <= 0:
+                raise ValueError("ZIP 大小上限不足以写入文件头")
+            size = min(file_stat.st_size - offset, capacity)
+            add_entry(_QuoteArchiveEntry(image_path, part_name, offset, size))
+            offset += size
+            part_number += 1
+
+    if current:
+        volumes.append(current)
+    return _QuoteExportPlan(volumes, missing_ids, split_images)
+
+
+def _write_quote_volume(
+    output: BinaryIO, data_dir: Path, group_id: str, entries: List[_QuoteArchiveEntry], max_bytes: int
+) -> int:
+    """生成单卷，核对最终大小并将文件指针移回开头。"""
+    with ZipFile(output, mode="w", compression=ZIP_STORED, allowZip64=False) as archive:
+        for entry in entries:
+            path = _validate_image_path(data_dir, group_id, entry.image_path)
+            with path.open("rb") as image:
+                image.seek(entry.offset)
+                with archive.open(entry.name, mode="w") as member:
+                    remaining = entry.size
+                    while remaining:
+                        chunk = image.read(min(remaining, 256 * 1024))
+                        if not chunk:
+                            raise OSError(f"打包时 {entry.name} 的原图大小已变化")
+                        member.write(chunk)
+                        remaining -= len(chunk)
+    size = output.tell()
+    if size > max_bytes:
+        raise ValueError("ZIP 实际大小超过配置的单卷上限")
+    output.seek(0)
+    return size
+
+
+def _read_quote_chunk(archive_file: BinaryIO, size: int) -> str:
+    chunk = archive_file.read(size)
+    if len(chunk) != size:
+        raise OSError("临时 ZIP 读取不完整")
+    return base64.b64encode(chunk).decode("ascii")
+
+
+async def _quote_file_io(operation: Callable[..., _QuoteIOResult], *args: Any) -> _QuoteIOResult:
+    """取消时等线程结束读写，再让调用方关闭临时文件。"""
+    worker = asyncio.create_task(asyncio.to_thread(operation, *args))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        await asyncio.gather(worker, return_exceptions=True)
+        raise
+
+
+def _preview_quote(data_dir: Path, quote_id: int, group_id: str) -> Dict[str, str]:
     """读取指定群的预览；原图缺失或不可解码时不改动语录记录。"""
-    with closing(sqlite3.connect(DB_PATH)) as db:
+    with closing(sqlite3.connect(data_dir / QUOTE_DB_NAME)) as db:
         row = db.execute(
             "SELECT image_path FROM group_quotes WHERE group_id = ? AND id = ?", (group_id, quote_id)
         ).fetchone()
     if row is None:
         return {"error": "这条语录已不存在，请刷新列表。"}
 
+    path = _validate_image_path(data_dir, group_id, row[0])
     try:
-        path = _validate_image_path(group_id, Path(row[0]))
-        with Image.open(path, formats=("JPEG", "PNG", "WEBP", "GIF", "BMP")) as original:
-            if original.width * original.height > WEBUI_PREVIEW_MAX_PIXELS:
-                return {"error": "图片尺寸过大，无法预览。"}
-            original.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
-            if "A" in original.getbands() or "transparency" in original.info:
-                with original.convert("RGBA") as transparent:
-                    image = Image.new("RGB", transparent.size, "white")
-                    image.paste(transparent, mask=transparent.getchannel("A"))
-            else:
-                image = original.convert("RGB")
-            with image:
-                for edge, quality in ((1600, 85), (1200, 78), (800, 70)):
-                    image.thumbnail((edge, edge), Image.Resampling.LANCZOS)
-                    with BytesIO() as output:
-                        image.save(output, format="JPEG", quality=quality)
-                        if output.tell() <= WEBUI_PREVIEW_MAX_BYTES:
-                            encoded = base64.b64encode(output.getbuffer()).decode("ascii")
-                            return {"src": f"data:image/jpeg;base64,{encoded}"}
+        with _load_preview_image(path, 1600) as image:
+            for edge, quality in ((1600, 85), (1200, 78), (800, 70)):
+                image.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+                with BytesIO() as output:
+                    image.save(output, format="JPEG", quality=quality)
+                    if output.tell() <= WEBUI_PREVIEW_MAX_BYTES:
+                        encoded = base64.b64encode(output.getbuffer()).decode("ascii")
+                        return {"src": f"data:image/jpeg;base64,{encoded}"}
+    except _PreviewImageTooLarge as error:
+        return {"error": str(error)}
     except FileNotFoundError:
         return {"error": "语录图片文件已丢失。"}
-    except (OSError, ValueError, Image.DecompressionBombError):
+    except PermissionError:
+        raise
+    except OSError as error:
+        if error.errno is not None:
+            raise
+        return {"error": "语录图片无效或不可读取。"}
+    except (ValueError, SyntaxError, Image.DecompressionBombError):
         return {"error": "语录图片无效或不可读取。"}
     return {"error": "图片超过 WebUI 预览大小限制。"}
 
 
 def _save_quote(
+    data_dir: Path,
     *,
     group_id: str,
     user_id: str,
@@ -526,15 +1080,15 @@ def _save_quote(
     image_bytes = base64.b64decode(image_base64)
     if not image_hash:
         image_hash = hashlib.sha256(image_bytes).hexdigest()
-    image_path = IMAGES_DIR / group_id / f"{image_hash}.png"
+    image_path = _relative_image_path(group_id, image_hash)
 
-    with closing(sqlite3.connect(DB_PATH)) as db, db:
+    with closing(sqlite3.connect(data_dir / QUOTE_DB_NAME)) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        _validate_image_path(group_id, image_path)
+        path = _validate_image_path(data_dir, group_id, image_path)
         # 保存图片文件
-        image_path.parent.mkdir(parents=True, exist_ok=True)
-        if not image_path.exists():
-            image_path.write_bytes(image_bytes)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            path.write_bytes(image_bytes)
 
         existing = db.execute(
             "SELECT id FROM group_quotes WHERE group_id = ? AND image_hash = ?", (group_id, image_hash)
@@ -548,7 +1102,7 @@ def _save_quote(
             INSERT INTO group_quotes (group_id, user_id, user_nickname, image_hash, image_path, message_id, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (group_id, user_id, user_nickname, image_hash, str(image_path), message_id, time.time()),
+            (group_id, user_id, user_nickname, image_hash, image_path, message_id, time.time()),
         )
         quote_id = cursor.lastrowid
         assert quote_id is not None
@@ -565,13 +1119,13 @@ def _save_quote(
                 (group_id, count - max_quotes),
             )
             for (stale_path,) in stale_rows:
-                _validate_image_path(group_id, Path(stale_path)).unlink(missing_ok=True)
+                _validate_image_path(data_dir, group_id, stale_path).unlink(missing_ok=True)
 
     return quote_id, True
 
 
-def _read_quote(group_id: str, quote_id: Optional[int]) -> Optional[Tuple[int, Optional[str]]]:
-    with closing(sqlite3.connect(DB_PATH)) as db, db:
+def _read_quote(data_dir: Path, group_id: str, quote_id: Optional[int]) -> Optional[Tuple[int, Optional[str]]]:
+    with closing(sqlite3.connect(data_dir / QUOTE_DB_NAME)) as db:
         if quote_id is None:
             query = "SELECT id, image_path FROM group_quotes WHERE group_id = ? ORDER BY RANDOM() LIMIT 1"
             params = (group_id,)
@@ -579,29 +1133,22 @@ def _read_quote(group_id: str, quote_id: Optional[int]) -> Optional[Tuple[int, O
             query = "SELECT id, image_path FROM group_quotes WHERE group_id = ? AND id = ?"
             params = (group_id, quote_id)
         row = db.execute(query, params).fetchone()
-        if row is None:
-            return None
+    if row is None:
+        return None
 
-        selected_id, image_path = row
-        path = _validate_image_path(group_id, Path(image_path))
-        try:
-            image_bytes = path.read_bytes()
-        except FileNotFoundError:
-            # 文件丢失，清理孤立记录
-            db.execute("BEGIN IMMEDIATE")
-            if not path.is_file():
-                db.execute("DELETE FROM group_quotes WHERE group_id = ? AND id = ?", (group_id, selected_id))
-                return selected_id, None
-            if db.execute("SELECT 1 FROM group_quotes WHERE id = ?", (selected_id,)).fetchone() is None:
-                return None
-            image_bytes = path.read_bytes()
-        return selected_id, base64.b64encode(image_bytes).decode("ascii")
+    selected_id, image_path = row
+    path = _validate_image_path(data_dir, group_id, image_path)
+    try:
+        image_bytes = path.read_bytes()
+    except FileNotFoundError:
+        return selected_id, None
+    return selected_id, base64.b64encode(image_bytes).decode("ascii")
 
 
 def _delete_quote(
-    quote_id: int, *, group_id: Optional[str] = None, submitter_id: Optional[str] = None
+    data_dir: Path, quote_id: int, *, group_id: Optional[str] = None, submitter_id: Optional[str] = None
 ) -> Tuple[Literal["deleted", "not_submitter", "not_found"], Optional[str]]:
-    with closing(sqlite3.connect(DB_PATH)) as db, db:
+    with closing(sqlite3.connect(data_dir / QUOTE_DB_NAME)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT group_id, user_id, image_path FROM group_quotes WHERE id = ?", (quote_id,)).fetchone()
         if row is None:
@@ -612,7 +1159,7 @@ def _delete_quote(
         if submitter_id is not None and stored_submitter_id != submitter_id:
             return "not_submitter", None
         db.execute("DELETE FROM group_quotes WHERE id = ? AND group_id = ?", (quote_id, stored_group_id))
-        _validate_image_path(stored_group_id, Path(image_path)).unlink(missing_ok=True)
+        _validate_image_path(data_dir, stored_group_id, image_path).unlink(missing_ok=True)
     return "deleted", stored_group_id
 
 
