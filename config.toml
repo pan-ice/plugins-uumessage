@@ -1,6 +1,0 @@
-[plugin]
-enabled = true
-config_version = "1.0.0"
-
-[limits]
-max_quotes_per_group = 500

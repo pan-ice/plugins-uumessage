@@ -27,7 +27,6 @@ MaiBot 第三方插件，实现 QQ 群内图片投稿与随机语录功能。
 plugins/group-quotes/
 ├── _manifest.json
 ├── plugin.py
-├── config.toml
 ├── webui.json
 ├── webui.html
 └── .gitignore
@@ -37,7 +36,9 @@ plugins/group-quotes/
 
 ## 配置
 
-编辑 `config.toml`：
+MaiBot 会在缺少配置时生成本地 `config.toml`，该文件不纳入 Git 追踪。从仍追踪该文件的旧版通过 Git 更新前，请先备份自己的配置。
+
+编辑本地 `config.toml`：
 
 ```toml
 [plugin]
