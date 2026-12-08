@@ -5,8 +5,8 @@ from __future__ import annotations
 from contextlib import closing
 from io import BytesIO
 from pathlib import Path
-from shutil import copy2
-from stat import S_ISREG
+from shutil import copytree
+from stat import S_ISDIR, S_ISREG
 from tempfile import TemporaryDirectory, TemporaryFile
 from typing import Any, BinaryIO, Callable, Dict, List, Literal, NamedTuple, Optional, Tuple, TypeVar, Union
 from uuid import uuid4
@@ -107,13 +107,11 @@ class GroupQuotesPlugin(MaiBotPlugin):
 
     async def on_load(self) -> None:
         """插件加载时初始化数据目录和数据库。"""
-        migration = await asyncio.to_thread(
+        migrated_from = await asyncio.to_thread(
             _initialize_storage, self._storage_dir, LEGACY_DATA_DIR, plugin_id=self.ctx.plugin_id
         )
-        if migration is not None:
-            self.ctx.logger.info("已从 %s 迁移群友语录至 %s，旧数据已保留", migration.source, self._storage_dir)
-            if migration.missing_images:
-                self.ctx.logger.warning("旧语录库有 %d 条缺少图片文件，已保留记录及编号", migration.missing_images)
+        if migrated_from is not None:
+            self.ctx.logger.info("已从 %s 迁移群友语录至 %s，旧数据已保留", migrated_from, self._storage_dir)
         self.ctx.logger.info("群友语录插件已加载")
 
     async def on_unload(self) -> None:
@@ -623,11 +621,6 @@ class GroupQuotesPlugin(MaiBotPlugin):
 # ---------------------------------------------------------------------------
 
 
-class _QuoteMigration(NamedTuple):
-    source: Path
-    missing_images: int
-
-
 def _check_storage_path(path: Path) -> None:
     if path.is_symlink() or path.is_junction() or path.resolve() != path:
         raise ValueError(f"语录数据路径不能使用链接：{path}")
@@ -707,7 +700,7 @@ def _check_empty_migration_target(data_dir: Path) -> None:
         raise FileExistsError("持久语录库已有投稿或迁移历史，不会覆盖")
 
 
-def _initialize_storage(data_dir: Path, legacy_dir: Path, *, plugin_id: str) -> Optional[_QuoteMigration]:
+def _initialize_storage(data_dir: Path, legacy_dir: Path, *, plugin_id: str) -> Optional[Path]:
     """打开持久语录库，必要时迁移同插件的旧数据。"""
     data_dir = data_dir.parent.resolve() / data_dir.name
     db_path = data_dir / QUOTE_DB_NAME
@@ -718,7 +711,8 @@ def _initialize_storage(data_dir: Path, legacy_dir: Path, *, plugin_id: str) -> 
     if _quote_db_can_receive_migration(db_path):
         source = _find_legacy_storage(legacy_dir, plugin_id)
         if source is not None:
-            return _QuoteMigration(source, _migrate_legacy_storage(source, data_dir))
+            _migrate_legacy_storage(source, data_dir)
+            return source
 
     images_dir.mkdir(parents=True, exist_ok=True)
     _prepare_quote_db(db_path)
@@ -746,8 +740,10 @@ def _prepare_quote_db(db_path: Path) -> None:
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_group_quotes_dedup ON group_quotes(group_id, image_hash)")
 
 
-def _migrate_legacy_storage(legacy_dir: Path, data_dir: Path) -> int:
-    """复制旧库和引用的图片，校验完成后一次性启用新目录。"""
+def _migrate_legacy_storage(legacy_dir: Path, data_dir: Path) -> None:
+    """复制旧 data 目录，仅在副本上校验数据库并更新图片路径。"""
+    if data_dir.is_relative_to(legacy_dir) or legacy_dir.is_relative_to(data_dir):
+        raise ValueError("新旧语录数据目录不能重叠")
     legacy_db = legacy_dir / QUOTE_DB_NAME
     for path in (legacy_dir, legacy_dir / "images", *(legacy_dir / name for name in QUOTE_DB_FILES)):
         _check_storage_path(path)
@@ -756,36 +752,78 @@ def _migrate_legacy_storage(legacy_dir: Path, data_dir: Path) -> int:
     _check_empty_migration_target(data_dir)
 
     data_dir.parent.mkdir(parents=True, exist_ok=True)
-    missing_images = 0
-    with TemporaryDirectory(prefix=".quotes-migrate-", dir=data_dir.parent) as temporary:
+    with (
+        TemporaryDirectory(prefix=".quotes-migrate-", dir=data_dir.parent) as temporary,
+        closing(sqlite3.connect(f"{legacy_db.as_uri()}?mode=ro", uri=True)) as source,
+    ):
+        source_version = source.execute("PRAGMA data_version").fetchone()[0]
+        source_snapshot = _snapshot_migration_tree(legacy_dir)
         staged = Path(temporary) / data_dir.name
-        (staged / "images").mkdir(parents=True)
+        wal_index = f"{QUOTE_DB_NAME}-shm"
+        copytree(
+            legacy_dir,
+            staged,
+            symlinks=True,
+            ignore=lambda directory, names: [wal_index] if Path(directory) == legacy_dir and wal_index in names else [],
+        )
+        staged_snapshot = _snapshot_migration_tree(staged)
+        if staged_snapshot.keys() != source_snapshot.keys() - {Path(wal_index)}:
+            raise OSError("旧语录数据目录副本不完整")
+
         staged_db = staged / QUOTE_DB_NAME
-        with (
-            closing(sqlite3.connect(f"{legacy_db.as_uri()}?mode=ro", uri=True)) as source,
-            closing(sqlite3.connect(staged_db)) as target,
-            target,
-        ):
-            source.backup(target)
+        with closing(sqlite3.connect(f"{staged_db.as_uri()}?mode=rw", uri=True)) as target, target:
+            integrity = target.execute("PRAGMA quick_check").fetchone()
+            if integrity != ("ok",):
+                raise ValueError(f"旧语录数据库副本未通过完整性检查：{integrity}")
             rows = target.execute("SELECT id, group_id, image_hash FROM group_quotes").fetchall()
-            if rows and not (legacy_dir / "images").is_dir():
+            if rows and not (staged / "images").is_dir():
                 raise FileNotFoundError("旧语录库缺少 images 目录，请恢复完整备份后再迁移")
             for quote_id, group_id, image_hash in rows:
                 image_path = _relative_image_path(group_id, image_hash)
                 old_image = _validate_image_path(legacy_dir, group_id, image_path)
                 new_image = _validate_image_path(staged, group_id, image_path)
-                if old_image.is_file():
-                    new_image.parent.mkdir(parents=True, exist_ok=True)
-                    copy2(old_image, new_image)
-                elif old_image.exists():
-                    raise ValueError(f"旧语录 #{quote_id} 的图片不是普通文件")
-                else:
-                    missing_images += 1
+                _verify_migration_image(old_image, new_image, quote_id)
                 target.execute("UPDATE group_quotes SET image_path = ? WHERE id = ?", (image_path, quote_id))
             target.execute(f"PRAGMA user_version = {QUOTE_MIGRATION_VERSION}")
+        (staged / "images").mkdir(exist_ok=True)
         _prepare_quote_db(staged_db)
+        if (
+            source.execute("PRAGMA data_version").fetchone()[0] != source_version
+            or _snapshot_migration_tree(legacy_dir) != source_snapshot
+        ):
+            raise RuntimeError("迁移期间检测到旧语录数据有变化，请停止所有写入旧目录的实例后重试")
         _publish_migrated_storage(staged, data_dir)
-    return missing_images
+
+
+def _snapshot_migration_tree(root: Path) -> Dict[Path, Tuple[int, int, int, int, int, int]]:
+    """记录普通目录和文件的状态，拒绝复制链接或特殊文件。"""
+    snapshot = {}
+    pending = [root]
+    while pending:
+        path = pending.pop()
+        _check_storage_path(path)
+        info = path.stat()
+        if S_ISDIR(info.st_mode):
+            pending.extend(path.iterdir())
+        elif not S_ISREG(info.st_mode):
+            raise ValueError(f"旧语录数据目录含有特殊文件：{path}")
+        snapshot[path.relative_to(root)] = (
+            info.st_mode, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+        )
+    return snapshot
+
+
+def _verify_migration_image(source: Path, target: Path, quote_id: int) -> None:
+    """确认被数据库引用的非空原图与整目录副本一致。"""
+    try:
+        source_stat = source.stat()
+        if not S_ISREG(source_stat.st_mode) or not source_stat.st_size:
+            raise ValueError(f"旧语录 #{quote_id} 的原图不是非空普通文件：{source}")
+        with source.open("rb") as old_image, target.open("rb") as new_image:
+            if hashlib.file_digest(old_image, "sha256").digest() != hashlib.file_digest(new_image, "sha256").digest():
+                raise ValueError(f"旧语录 #{quote_id} 的原图副本与旧文件不一致：{source}")
+    except FileNotFoundError as error:
+        raise FileNotFoundError(f"旧语录 #{quote_id} 的原图文件缺失，无法迁移：{error.filename}") from error
 
 
 def _publish_migrated_storage(staged: Path, data_dir: Path) -> None:
