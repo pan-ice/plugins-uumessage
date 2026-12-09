@@ -1,0 +1,42 @@
+{
+  "schema_version": 2,
+  "required_capabilities": ["custom_pages"],
+  "pages": [
+    {
+      "id": "quotes",
+      "mode": "custom",
+      "title": "群友语录",
+      "description": "按群和编号管理已收录的图片语录。",
+      "icon": "list",
+      "entry": "webui.html",
+      "queries": {
+        "groups": {"api": "quotes_webui_groups"},
+        "list": {
+          "api": "quotes_webui_list",
+          "parameters": {
+            "group_id": {"type": "string", "max_length": 64},
+            "quote_id": {"type": "string", "max_length": 24},
+            "page": {"type": "integer", "minimum": 1}
+          }
+        },
+        "preview": {
+          "api": "quotes_webui_preview",
+          "parameters": {
+            "quote_id": {"type": "string", "required": true, "max_length": 24},
+            "group_id": {"type": "string", "required": true, "max_length": 64}
+          }
+        }
+      },
+      "actions": {
+        "delete": {
+          "api": "quotes_webui_delete",
+          "confirmation": "确定删除当前选中的语录和存档图片？此操作不可撤销。",
+          "parameters": {
+            "quote_id": {"type": "string", "required": true, "max_length": 24},
+            "group_id": {"type": "string", "required": true, "max_length": 64}
+          }
+        }
+      }
+    }
+  ]
+}
