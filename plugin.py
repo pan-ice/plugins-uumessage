@@ -231,12 +231,17 @@ class GroupQuotesPlugin(MaiBotPlugin):
             await self.ctx.send.text("被回复的消息中没有图片", stream_id)
             return False, "无图片", True
 
-        # 6. 提取图片数据
-        image_hash = str(image_component.get("hash", "")).strip()
-        image_base64 = str(image_component.get("binary_data_base64", "")).strip()
+        # 6. MaiBot 1.4.10 起，历史消息即使请求了二进制数据，也可能只带图片哈希。
+        image_hash = str(image_component.get("hash") or "").strip().lower()
+        image_bytes = None
+        inline = image_component.get("binary_data_base64")
+        if inline:
+            image_bytes = await asyncio.to_thread(_decode_quote_image, inline, image_hash)
+        if not image_bytes and image_hash:
+            image_bytes = await self._get_image_by_hash(image_hash)
 
-        if not image_base64:
-            await self.ctx.send.text("无法获取图片数据（消息可能已过期）", stream_id)
+        if not image_bytes:
+            await self.ctx.send.text("无法获取图片数据，请重新发送原图后再回复 /投稿。", stream_id)
             return False, "无图片数据", True
 
         # 7. 获取投稿者昵称
@@ -250,7 +255,7 @@ class GroupQuotesPlugin(MaiBotPlugin):
             user_nickname=user_nickname,
             message_id=target_message_id,
             image_hash=image_hash,
-            image_base64=image_base64,
+            image_bytes=image_bytes,
             max_quotes=self.config.limits.max_quotes_per_group,
         )
         if not created:
@@ -259,6 +264,23 @@ class GroupQuotesPlugin(MaiBotPlugin):
 
         await self.ctx.send.text(f"投稿成功！语录编号：#{quote_id}", stream_id)
         return True, "投稿成功", True
+
+    async def _get_image_by_hash(self, image_hash: str) -> Optional[bytes]:
+        """仅使用本群被回复消息里的图片哈希查询 MaiBot 图片库。"""
+        try:
+            result = await self.ctx.call_capability("image.get_by_hash", hash=image_hash, timeout_ms=8000)
+        except Exception as exc:
+            # Runner 的 RPC 异常类型不属于 SDK，取消任务仍由 asyncio 向上传递。
+            self.ctx.logger.warning("投稿调用 image.get_by_hash 失败（%s）", type(exc).__name__)
+            return None
+        image = result.get("image") if isinstance(result, dict) and result.get("success") else None
+        if not isinstance(image, dict) or image.get("hash") != image_hash:
+            self.ctx.logger.warning("投稿时 MaiBot 图片库未返回匹配的图片")
+            return None
+        data = await asyncio.to_thread(_decode_quote_image, image.get("base64"), image_hash)
+        if not data:
+            self.ctx.logger.warning("投稿时 MaiBot 图片库返回的图片数据无效或与原图哈希不符")
+        return data
 
     # ---- /群友语录 ----
 
@@ -1103,6 +1125,19 @@ def _preview_quote(data_dir: Path, quote_id: int, group_id: str) -> Dict[str, st
     return {"error": "图片超过 WebUI 预览大小限制。"}
 
 
+def _decode_quote_image(encoded: Any, image_hash: str) -> Optional[bytes]:
+    """拒绝无效的 Base64 和内容与消息中 SHA-256 不符的图片。"""
+    if not isinstance(encoded, str):
+        return None
+    try:
+        data = base64.b64decode(encoded.strip(), validate=True)
+    except ValueError:
+        return None
+    if not data or (image_hash and hashlib.sha256(data).hexdigest() != image_hash):
+        return None
+    return data
+
+
 def _save_quote(
     data_dir: Path,
     *,
@@ -1111,11 +1146,10 @@ def _save_quote(
     user_nickname: str,
     message_id: str,
     image_hash: str,
-    image_base64: str,
+    image_bytes: bytes,
     max_quotes: int,
 ) -> Tuple[int, bool]:
     # 计算哈希（如果缺失）
-    image_bytes = base64.b64decode(image_base64)
     if not image_hash:
         image_hash = hashlib.sha256(image_bytes).hexdigest()
     image_path = _relative_image_path(group_id, image_hash)
