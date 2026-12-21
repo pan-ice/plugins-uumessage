@@ -16,6 +16,7 @@
     .table-scroll { overflow-x: auto; }
     .maibot-table th { white-space: nowrap; }
     .maibot-table td { overflow-wrap: anywhere; }
+    .maibot-table .submitter { max-width: 100%; white-space: normal; }
     .layout { display: grid; gap: 12px; align-items: start; }
     .layout > * { min-width: 0; }
     .preview { max-height: 66vh; overflow: auto; margin-block: 12px; }
@@ -31,7 +32,7 @@
 </head>
 <body class="maibot-page">
 <main>
-  <p class="maibot-muted">按群或编号筛选，点击编号预览图片。删除不会撤回已发送的群消息。</p>
+  <p class="maibot-muted">点击编号预览图片，点击投稿人筛选其语录。删除不会撤回已发送的群消息。</p>
   <fieldset id="workspace" aria-label="语录库" disabled>
     <form id="filters" class="maibot-card">
       <div class="field">
@@ -39,8 +40,19 @@
         <select id="group" class="maibot-select"><option value="">全部群聊</option></select>
       </div>
       <div class="field">
+        <label for="submitter">投稿人</label>
+        <input id="submitter" class="maibot-input" type="search" maxlength="100" placeholder="昵称关键词或完整 QQ 号">
+      </div>
+      <div class="field">
         <label for="number">语录编号</label>
         <input id="number" class="maibot-input" type="search" maxlength="24" placeholder="例如 #12">
+      </div>
+      <div class="field">
+        <label for="sort-order">编号排序</label>
+        <select id="sort-order" class="maibot-select">
+          <option value="asc">从小到大</option>
+          <option value="desc">从大到小</option>
+        </select>
       </div>
       <div class="toolbar">
         <button type="submit" class="maibot-button maibot-button-primary">筛选</button>
@@ -81,7 +93,9 @@
   const byId = (id) => document.getElementById(id);
   const workspace = byId('workspace');
   const group = byId('group');
+  const submitter = byId('submitter');
   const number = byId('number');
+  const sortOrder = byId('sort-order');
   const rows = byId('rows');
   const detail = byId('detail');
   const image = byId('image');
@@ -90,12 +104,18 @@
   const groupNames = new Map();
   const date = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
   let busy = false;
-  let filters = { group_id: '', quote_id: '' };
   let page = 1;
   let selected = null;
 
-  const currentFilters = () => ({ group_id: group.value, quote_id: number.value.trim() });
+  const currentFilters = () => ({
+    group_id: group.value,
+    submitter: submitter.value.trim(),
+    quote_id: number.value.trim(),
+    descending: sortOrder.value === 'desc',
+  });
+  let filters = currentFilters();
   const groupLabel = (id) => groupNames.has(id) ? `${groupNames.get(id)}（${id}）` : `群 ${id}`;
+  const submitterLabel = (record) => record.user_nickname ? `${record.user_nickname}（${record.user_id}）` : record.user_id;
   const quoteDate = (record) => date.format(record.created_at * 1000);
 
   async function run(task) {
@@ -146,7 +166,16 @@
     button.addEventListener('click', () => run(() => preview(record, button)));
     row.insertCell().append(button);
     row.insertCell().textContent = groupLabel(record.group_id);
-    row.insertCell().textContent = record.user_nickname || record.user_id;
+    const author = document.createElement('button');
+    author.type = 'button';
+    author.className = 'maibot-button submitter';
+    author.textContent = submitterLabel(record);
+    author.setAttribute('aria-label', `筛选投稿人 ${author.textContent}`);
+    author.addEventListener('click', () => {
+      submitter.value = record.user_id;
+      void run(() => loadQuotes(1, currentFilters()));
+    });
+    row.insertCell().append(author);
     row.insertCell().textContent = quoteDate(record);
     return row;
   }
@@ -160,7 +189,8 @@
     rows.replaceChildren(...result.rows.map(displayRow));
     byId('summary').textContent = `共 ${result.total} 条 · 第 ${page} / ${result.pages} 页`;
     byId('empty').hidden = result.total > 0;
-    byId('empty').textContent = filters.group_id || filters.quote_id ? '没有符合条件的语录。' : '还没有语录。';
+    byId('empty').textContent = filters.group_id || filters.submitter || filters.quote_id
+      ? '没有符合条件的语录。' : '还没有语录。';
     byId('previous').disabled = page === 1;
     byId('next').disabled = page === result.pages;
   }
@@ -172,7 +202,7 @@
     const target = { quote_id: record.id, group_id: record.group_id };
     selected = target;
     byId('detail-title').textContent = `语录 #${record.id}`;
-    const author = record.user_nickname ? `${record.user_nickname}（${record.user_id}）` : record.user_id;
+    const author = submitterLabel(record);
     byId('detail-meta').textContent = `${groupLabel(record.group_id)} · 投稿人 ${author} · ${quoteDate(record)}`;
     imageNote.textContent = '';
     detail.hidden = false;
@@ -212,6 +242,10 @@
   byId('filters').addEventListener('submit', (event) => {
     event.preventDefault();
     void run(() => loadQuotes(1, currentFilters()));
+  });
+  sortOrder.addEventListener('change', async () => {
+    await run(() => loadQuotes(1, currentFilters()));
+    sortOrder.value = filters.descending ? 'desc' : 'asc';
   });
   byId('refresh').addEventListener('click', refresh);
   byId('previous').addEventListener('click', () => run(() => loadQuotes(page - 1)));

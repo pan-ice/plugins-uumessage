@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "id": "github.pan-ice.plugins-uumessage",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "name": "群友语录",
   "description": "群聊图片语录，支持固定编号、随机查看和按编号删除，以及在 MaiBot WebUI 中跨群查阅和管理。",
   "author": {
@@ -16,8 +16,8 @@
     "issues": "https://github.com/pan-ice/plugins-uumessage/issues"
   },
   "host_application": {
-    "min_version": "1.4.0",
-    "max_version": "1.4.99"
+    "min_version": "1.4.9",
+    "max_version": "1.5.99"
   },
   "sdk": {
     "min_version": "2.20.0",

@@ -6,7 +6,7 @@
       "id": "quotes",
       "mode": "custom",
       "title": "群友语录",
-      "description": "按群和编号管理已收录的图片语录。",
+      "description": "按群聊、投稿人和编号管理已收录的图片语录。",
       "icon": "list",
       "entry": "webui.html",
       "queries": {
@@ -15,7 +15,9 @@
           "api": "quotes_webui_list",
           "parameters": {
             "group_id": {"type": "string", "max_length": 64},
+            "submitter": {"type": "string", "max_length": 100},
             "quote_id": {"type": "string", "max_length": 24},
+            "descending": {"type": "boolean"},
             "page": {"type": "integer", "minimum": 1}
           }
         },

@@ -58,7 +58,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用群友语录插件")
-    config_version: str = Field(default="1.1.0", description="配置版本")
+    config_version: str = Field(default="1.1.1", description="配置版本")
 
 
 class LimitsConfig(PluginConfigBase):
@@ -68,7 +68,11 @@ class LimitsConfig(PluginConfigBase):
     __ui_icon__ = "shield"
     __ui_order__ = 1
 
-    max_quotes_per_group: int = Field(default=500, description="每个群最大语录数量，超出后自动清理最旧记录")
+    max_quotes_per_group: int = Field(
+        default=500,
+        ge=1,
+        description="每个群最大语录数量，至少为 1，超出后自动清理最旧记录",
+    )
     export_zip_max_mib: int = Field(
         default=200,
         ge=1,
@@ -137,11 +141,20 @@ class GroupQuotesPlugin(MaiBotPlugin):
         return {"groups": [{"id": group_id, "name": names.get(group_id, "")} for group_id in group_ids]}
 
     @API("quotes_webui_list", public=False)
-    async def webui_list(self, group_id: str = "", quote_id: str = "", page: int = 1) -> Dict[str, Any]:
+    async def webui_list(
+        self,
+        group_id: str = "",
+        quote_id: str = "",
+        page: int = 1,
+        descending: bool = False,
+        submitter: str = "",
+    ) -> Dict[str, Any]:
         number = _parse_quote_id(quote_id)
         if quote_id.strip() and number is None:
             return {"error": "请输入有效的语录编号，例如 #12。"}
-        return await asyncio.to_thread(_list_quotes, self._storage_dir, group_id, number, page)
+        return await asyncio.to_thread(
+            _list_quotes, self._storage_dir, group_id, number, page, descending, submitter.strip()
+        )
 
     @API("quotes_webui_preview", public=False)
     async def webui_preview(self, quote_id: str, group_id: str) -> Dict[str, str]:
@@ -210,18 +223,15 @@ class GroupQuotesPlugin(MaiBotPlugin):
             await self.ctx.send.text("无法获取被回复的消息", stream_id)
             return False, "无目标消息 ID", True
 
-        # 4. 通过 SDK 获取被回复的消息（含图片二进制）
+        # 4. 仅在当前聊天流查询被回复的消息，不请求图片二进制。
         # ctx.message.get_by_id 成功时直接返回消息字典（SDK 已解包 success/message），
         # 失败时返回 None 或包含 error 的字典。
-        result = await self.ctx.message.get_by_id(target_message_id, stream_id=stream_id, include_binary_data=True)
-        if not result or not isinstance(result, dict) or "error" in result:
-            error_msg = result.get("error", "未知错误") if isinstance(result, dict) else "返回为空"
+        replied_message = await self.ctx.message.get_by_id(target_message_id, stream_id=stream_id)
+        if not isinstance(replied_message, dict) or not replied_message or "error" in replied_message:
+            error_msg = replied_message.get("error", "未知错误") if isinstance(replied_message, dict) else "返回为空"
             self.ctx.logger.warning(f"获取被回复消息失败: {error_msg}")
             await self.ctx.send.text("被回复的消息不存在或已过期", stream_id)
             return False, "获取消息失败", True
-
-        # result 本身就是消息字典，无需再取 .message
-        replied_message = result
 
         # 5. 从被回复消息中找图片组件
         replied_raw = replied_message.get("raw_message", [])
@@ -231,15 +241,15 @@ class GroupQuotesPlugin(MaiBotPlugin):
             await self.ctx.send.text("被回复的消息中没有图片", stream_id)
             return False, "无图片", True
 
-        # 6. MaiBot 1.4.10 起，历史消息即使请求了二进制数据，也可能只带图片哈希。
+        # 6. 用被回复消息中的 SHA-256 哈希从 MaiBot 图片库读取原图。
         image_hash = str(image_component.get("hash") or "").strip().lower()
-        image_bytes = None
-        inline = image_component.get("binary_data_base64")
-        if inline:
-            image_bytes = await asyncio.to_thread(_decode_quote_image, inline, image_hash)
-        if not image_bytes and image_hash:
-            image_bytes = await self._get_image_by_hash(image_hash)
+        if not re.fullmatch(r"[0-9a-f]{64}", image_hash):
+            await self.ctx.send.text(
+                "无法获取图片数据，缺少有效的图片哈希。请重新发送原图后再回复 /投稿。", stream_id
+            )
+            return False, "无有效图片哈希", True
 
+        image_bytes = await self._get_image_by_hash(image_hash)
         if not image_bytes:
             await self.ctx.send.text("无法获取图片数据，请重新发送原图后再回复 /投稿。", stream_id)
             return False, "无图片数据", True
@@ -893,7 +903,9 @@ def _list_quote_group_ids(data_dir: Path) -> List[str]:
         return [row[0] for row in db.execute("SELECT DISTINCT group_id FROM group_quotes ORDER BY group_id")]
 
 
-def _list_quotes(data_dir: Path, group_id: str, quote_id: Optional[int], page: int) -> Dict[str, Any]:
+def _list_quotes(
+    data_dir: Path, group_id: str, quote_id: Optional[int], page: int, descending: bool, submitter: str
+) -> Dict[str, Any]:
     """在同一读取事务中取得计数和当前页，不加载图片文件。"""
     conditions: List[str] = []
     params: List[Union[int, str]] = []
@@ -903,6 +915,12 @@ def _list_quotes(data_dir: Path, group_id: str, quote_id: Optional[int], page: i
     if quote_id is not None:
         conditions.append("id = ?")
         params.append(quote_id)
+    if submitter:
+        if re.fullmatch(r"[0-9]+", submitter):
+            conditions.append("user_id = ?")
+        else:
+            conditions.append("instr(lower(user_nickname), lower(?)) > 0")
+        params.append(submitter)
     where = " WHERE " + " AND ".join(conditions) if conditions else ""
     with closing(sqlite3.connect(data_dir / QUOTE_DB_NAME)) as db, db:
         db.row_factory = sqlite3.Row
@@ -910,10 +928,12 @@ def _list_quotes(data_dir: Path, group_id: str, quote_id: Optional[int], page: i
         total = db.execute(f"SELECT COUNT(*) FROM group_quotes{where}", params).fetchone()[0]
         pages = max(1, (total + WEBUI_PAGE_SIZE - 1) // WEBUI_PAGE_SIZE)
         page = min(max(1, page), pages)
+        # 返回字符串以保留大编号的精度，排序使用表中的整数主键。
+        direction = "DESC" if descending else "ASC"
         rows = db.execute(
             "SELECT CAST(id AS TEXT) AS id, group_id, user_id, substr(user_nickname, 1, 100) AS user_nickname, "
             "created_at "
-            f"FROM group_quotes{where} ORDER BY id DESC LIMIT ? OFFSET ?",
+            f"FROM group_quotes{where} ORDER BY group_quotes.id {direction} LIMIT ? OFFSET ?",
             (*params, WEBUI_PAGE_SIZE, (page - 1) * WEBUI_PAGE_SIZE),
         ).fetchall()
     return {"rows": [dict(row) for row in rows], "total": total, "page": page, "pages": pages}
@@ -1133,7 +1153,7 @@ def _decode_quote_image(encoded: Any, image_hash: str) -> Optional[bytes]:
         data = base64.b64decode(encoded.strip(), validate=True)
     except ValueError:
         return None
-    if not data or (image_hash and hashlib.sha256(data).hexdigest() != image_hash):
+    if not data or hashlib.sha256(data).hexdigest() != image_hash:
         return None
     return data
 
@@ -1149,9 +1169,6 @@ def _save_quote(
     image_bytes: bytes,
     max_quotes: int,
 ) -> Tuple[int, bool]:
-    # 计算哈希（如果缺失）
-    if not image_hash:
-        image_hash = hashlib.sha256(image_bytes).hexdigest()
     image_path = _relative_image_path(group_id, image_hash)
 
     with closing(sqlite3.connect(data_dir / QUOTE_DB_NAME)) as db, db:
